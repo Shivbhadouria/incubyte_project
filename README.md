@@ -2,6 +2,10 @@
 
 ## Overview
 
+## Architecture Diagram
+
+![Incubyte Data Engineering Architecture](architecture.png)
+
 Snowflake SQL implementation of the Incubyte assessment using two sample
 feeds: - Pipe-delimited member feed with `H` header and `D` detail
 records. - JSON redemption feed containing an array of transactions.
