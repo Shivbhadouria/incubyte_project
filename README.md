@@ -1,361 +1,189 @@
-# SkyPoints Loyalty Data Engineering Assessment
+# Incubyte Data Engineer Technical Assessment
 
-A Snowflake-based ETL implementation for the Incubyte Data Engineer
-Technical Assessment. The solution processes two source feeds for the
-SkyPoints loyalty program:
+## Overview
 
-1.  A pipe-delimited member profile feed containing header (`H`) and
-    detail (`D`) records.
-2.  A semi-structured JSON feed containing member redemption
-    transactions.
+Snowflake SQL implementation of the Incubyte assessment using two sample
+feeds: - Pipe-delimited member feed with `H` header and `D` detail
+records. - JSON redemption feed containing an array of transactions.
 
-The implementation demonstrates raw ingestion, staging transformations,
-data-quality checks, quarantine handling, country-specific curation,
+The solution demonstrates raw landing, staging transformations, derived
+attributes, data-quality checks, quarantine, country-specific curation,
 latest-record selection, JSON flattening, and redemption-to-member
 joining.
 
-> **Scope note:** This repository demonstrates the assessment logic
-> using the supplied sample data (five member detail records and one
-> JSON document containing two redemption transactions). It is not a
-> benchmarked production deployment for billions of records per day.
-> Production-scale design recommendations are documented below.
+> **Scope:** Validation was performed on five member detail records and
+> one JSON document containing two transactions. This sample has not
+> been load-tested at billions of records per day.
 
-## 1. Technology stack
-
--   Snowflake
--   Snowflake SQL / SQL stored procedures
--   `VARIANT` and `LATERAL FLATTEN` for JSON processing
--   Git for source control (commit history should be included with the
-    submission)
-
-## 2. Architecture
+## Architecture
 
 ``` text
-                    Source System
-                         |
-              +----------+----------+
-              |                     |
-       Member flat file        Redemption JSON
-              |                     |
-              v                     v
-       RAW.MEMBER_FEED_RAW   RAW.REDEMPTIONS_RAW
-              |                     |
-       Parse H/D records       Parse JSON array
-       and validate           with FLATTEN
-              |                     |
-              v                     v
- STAGING.MEMBER_FEED_STAGING  STAGING.REDEMPTIONS_STAGING
-              |                     |
-       Age / stale flag               |
-       and quality checks             |
-              |                       |
-              v                       |
-       VW_MEMBER_LATEST                |
-              |                       |
-       Country refresh                 |
-       stored procedure                |
-              |                       |
-              v                       v
-       CURATED country tables <--- Member join
-       (India / USA / PHIL /
-          CAN / AU)
+Member flat file                         Redemption JSON
+       |                                        |
+       v                                        v
+RAW.MEMBER_FEED_RAW                     RAW.REDEMPTIONS_RAW
+       |                                        |
+       v                                        v
+Member parsing and validation           LATERAL FLATTEN
+       |                                        |
+       v                                        v
+STAGING.MEMBER_FEED_STAGING              STAGING.REDEMPTIONS_STAGING
+       |                                        |
+       v                                        |
+STAGING.VW_MEMBER_LATEST                          |
+       |                                        |
+       v                                        v
+Country refresh procedure  <---------- Member profile join
+       |
+       v
+CURATED country tables (INDIA / USA / PHIL / CAN / AU)
 ```
 
-### Snowflake namespaces
+## Snowflake objects
 
-  -------------------------------------------------------------------------------------------
-  Layer                   Object                                      Purpose
-  ----------------------- ------------------------------------------- -----------------------
-  RAW                     `INCUBYTE_DB.RAW.MEMBER_FEED_RAW`           Stores original member
-                                                                      feed lines and file
-                                                                      metadata
+**RAW** - `INCUBYTE_DB.RAW.MEMBER_FEED_RAW` -
+`INCUBYTE_DB.RAW.MEMBER_FEED_QUARANTINE` -
+`INCUBYTE_DB.RAW.REDEMPTIONS_RAW` -
+`INCUBYTE_DB.RAW.REDEMPTIONS_QUARANTINE`
 
-  RAW                     `INCUBYTE_DB.RAW.MEMBER_FEED_QUARANTINE`    Stores rejected member
-                                                                      records and reasons
+**STAGING** - `INCUBYTE_DB.STAGING.MEMBER_FEED_STAGING` -
+`INCUBYTE_DB.STAGING.VW_MEMBER_LATEST` -
+`INCUBYTE_DB.STAGING.REDEMPTIONS_STAGING`
 
-  RAW                     `INCUBYTE_DB.RAW.REDEMPTIONS_RAW`           Stores source JSON as
-                                                                      `VARIANT`
+**CURATED** - `HD_MEMBERS_INDIA` - `HD_MEMBERS_USA` -
+`HD_MEMBERS_PHIL` - `HD_MEMBERS_CAN` - `HD_MEMBERS_AU`
 
-  RAW                     `INCUBYTE_DB.RAW.REDEMPTIONS_QUARANTINE`    Stores invalid or
-                                                                      unmatched redemption
-                                                                      records
+All curated tables are in `INCUBYTE_DB.CURATED`.
 
-  STAGING                 `INCUBYTE_DB.STAGING.MEMBER_FEED_STAGING`   Parsed member
-                                                                      attributes and derived
-                                                                      columns
+## Member feed processing
 
-  STAGING                 `INCUBYTE_DB.STAGING.VW_MEMBER_LATEST`      Selects one latest
-                                                                      staged row per
-                                                                      normalized member name
+The member feed is pipe-delimited. Header records begin with `H`; detail
+records begin with `D`. The staging transformation parses the fields
+into typed columns.
 
-  STAGING                 `INCUBYTE_DB.STAGING.REDEMPTIONS_STAGING`   One row per redemption
-                                                                      transaction
+Derived fields: - **AGE:** calculated from DOB and the current date,
+adjusted for whether the birthday has occurred this year. -
+**STALE_MEMBER:** true when more than 90 days have elapsed since
+`LAST_FLIGHT_DATE`; null when the source flight date is absent.
 
-  CURATED                 `HD_MEMBERS_INDIA`, `HD_MEMBERS_USA`,       Country-specific member
-                          `HD_MEMBERS_PHIL`, `HD_MEMBERS_CAN`,        targets
-                          `HD_MEMBERS_AU`                             
-  -------------------------------------------------------------------------------------------
+Enrollment and last-flight dates use `YYYYMMDD`. The sample DOB
+`03051985` is interpreted as `MMDDYYYY`.
 
-The country target tables are created in `INCUBYTE_DB.CURATED`.
+### Postcode discrepancy
 
-## 3. Member flat-file processing
+The assessment field specification includes optional `Post_Code`, but
+the supplied sample header and detail lines do not contain that field.
+The staging column is retained as nullable and populated with `NULL`; no
+postcode value is fabricated.
 
-### Source layout
+### Key and latest-record assumptions
 
-The assessment describes a pipe-delimited feed with: - Header records
-beginning with `H` - Detail records beginning with `D` - Member name,
-member ID, enrollment date, last flight date, tier, agent, state,
-country, date of birth, and active flag
+The assessment identifies `Member_Name` as the key column and
+`Member_Id` as not being a key column. The latest-row view partitions by
+`UPPER(TRIM(MEMBER_NAME))`.
 
-The supplied detail records are Elena, Ravi, Mateo, Nora, and Jacob.
+The source feed does not provide a source-side update timestamp. The
+view uses ingestion timestamp, file name, and line number as
+deterministic fallback ordering fields. This does not prove the true
+chronological order of source-side changes. A production source contract
+should provide an effective timestamp or version/sequence.
 
-### Parsing and staging
+### Member procedure limitation
 
-The raw table preserves the original line in `RAW_LINE`, together
-with: - `FILE_NAME` - `LINE_NUMBER` - `INGESTION_TIMESTAMP` -
-`LOAD_STATUS`
+The member procedure version executed during the sample run used
+`INSERT` into staging. It inserted a second copy of the five sample
+members. The duplicates were identified and removed, leaving five unique
+staging members. **Do not treat that executed procedure version as safe
+for repeated incremental execution.** Before scheduling or reusing it,
+replace and test it with an idempotent `MERGE` implementation and
+reliable batch-level status handling.
 
-The staging transformation splits each detail line using the pipe
-delimiter, maps source positions to typed columns, and converts date
-strings into Snowflake `DATE` values.
+## Country-specific curation
 
-Derived columns:
+`STAGING.VW_MEMBER_LATEST` selects one row per normalized member name.
+`CURATED.SP_REFRESH_COUNTRY_TABLES()` removes members from country
+targets that no longer match the latest country and merges the latest
+rows into the appropriate target.
 
--   **AGE:** calculated from date of birth and the current date, with a
-    birthday adjustment so the age is not simply the year difference.
--   **STALE_MEMBER:** set to `TRUE` when the number of days since
-    `LAST_FLIGHT_DATE` is greater than 90. It remains `NULL` when the
-    source flight date is absent.
+The country refresh procedure executed successfully. A controlled
+country-movement test moved Ravi from India to USA and restored him to
+India. The original sample state was restored.
 
-The sample date values for enrollment and last flight are parsed as
-`YYYYMMDD`. The sample DOB value `03051985` is interpreted as `MMDDYYYY`
-in the implemented transformation.
+The sample contains one member in each of five country tables.
+Cross-country duplicate validation returned zero rows.
 
-### Source specification discrepancy
+## JSON redemption processing
 
-The assessment's field specification includes an optional `Post_Code`
-field, but the supplied sample header and detail records do not contain
-a postcode value. The implementation therefore retains `POST_CODE` in
-the staging schema as nullable and populates it with `NULL` for the
-supplied sample. No postcode value is fabricated.
-
-## 4. Data quality and quarantine
-
-The member validation process checks, among other things:
-
--   Mandatory values: member name, member ID, and enrollment date.
--   Blank or missing member names.
--   Duplicate normalized member-name keys.
--   Invalid date strings.
--   Member ID length.
--   Date consistency and future dates.
--   Optional field lengths and allowed-value distributions.
-
-Invalid member records are written to `RAW.MEMBER_FEED_QUARANTINE` with
-the original raw line, file name, line number, error reason, and
-quarantine timestamp. Quarantine processing is designed to avoid
-inserting the same file/line record repeatedly.
-
-The JSON redemption validation checks required transaction/member
-fields, transaction date, non-negative miles, and accepted status
-values. Invalid redemption records are directed to
-`RAW.REDEMPTIONS_QUARANTINE`. A separate unmatched-member check
-identifies transactions whose member ID cannot be found in member
-staging.
-
-The supplied sample data passed the implemented validations; the final
-sample quarantine counts were zero.
-
-## 5. Country-specific curation and latest-record-wins
-
-The assessment requires members to be stored in country-specific target
-tables and requires the latest record to win when a member moves
-countries.
-
-The implemented process:
-
-1.  Normalizes `MEMBER_NAME` using `UPPER(TRIM(...))`.
-2.  Creates `STAGING.VW_MEMBER_LATEST` with `ROW_NUMBER()` partitioned
-    by normalized member name.
-3.  Orders candidate rows by ingestion timestamp, then file name, then
-    line number, descending.
-4.  Uses `CURATED.SP_REFRESH_COUNTRY_TABLES()` to remove a member from a
-    former country table when the latest staged row identifies a
-    different country.
-5.  Merges the latest member row into the corresponding country table.
-6.  Runs the country refresh in a transaction and rolls back if the
-    procedure encounters an error.
-
-### Important key assumption
-
-The assessment marks `Member_Name` as the key column and `Member_Id` as
-not being a key column. Accordingly, the implemented latest-row
-partition and country-target matching use normalized `MEMBER_NAME`. In a
-production system, the business should confirm that member name is a
-stable and unique identity key; a durable member identifier would
-normally be preferable if the source contract permits it.
-
-### Latest-record ordering limitation
-
-The supplied source layout does not include a source-side
-update/effective timestamp. Therefore, the implementation uses
-`INGESTION_TIMESTAMP`, `FILE_NAME`, and `LINE_NUMBER` as a deterministic
-fallback ordering. This demonstrates the movement logic but cannot prove
-the true chronological order of source-side business changes.
-
-For production, request a source-generated change timestamp or
-sequence/version number and use it as the primary ordering column. The
-assessment sample itself contains one row per member and does not
-contain a real country-movement history.
-
-### Country movement test
-
-A controlled test row was added for Ravi with a later ingestion
-timestamp and `COUNTRY = 'USA'`. After refreshing the country tables,
-Ravi appeared only in the USA target. The temporary row was removed, the
-procedure was run again, and Ravi returned to the India target. The
-original sample state was restored and revalidated.
-
-## 6. JSON redemption processing
-
-The raw redemption table stores the incoming JSON document as Snowflake
-`VARIANT`.
-
-The JSON contains: - `member_id` - `feed_date` - A `redemptions` array
-with transaction ID, transaction date, partner, miles redeemed, and
-status
-
-`LATERAL FLATTEN(INPUT => RAW_DATA:redemptions)` expands the array so
-that each redemption becomes an individual row in
+The source JSON is stored as Snowflake `VARIANT` in
+`RAW.REDEMPTIONS_RAW`. `LATERAL FLATTEN(INPUT => RAW_DATA:redemptions)`
+expands the redemption array into individual rows in
 `STAGING.REDEMPTIONS_STAGING`.
 
-The source `txn_id` is mapped to the staging column `REDEMPTION_ID`.
+Source `txn_id` maps to `REDEMPTION_ID`. Redemption rows are joined to
+member staging using `MEMBER_ID`. The sample references member `223457`,
+matching Elena.
 
-### Joining redemptions to members
+  Redemption ID   Partner       Miles Status
+  --------------- ----------- ------- -----------
+  RX10091         AeroLink      12000 COMPLETED
+  RX10092         SkyPoints      5000 PENDING
 
-The redemption staging table is joined to `STAGING.MEMBER_FEED_STAGING`
-using `MEMBER_ID`. This provides member profile context for each
-redemption transaction. The sample JSON references member `223457`,
-which matches Elena in the member feed.
+## Execution order
 
-The sample document contains two redemption objects, so one raw JSON
-document produces two staging transaction rows.
+Use the actual exported worksheet/script names in the repository.
+Logical dependency order:
 
-## 7. SQL execution order
+1.  Database, schema, warehouse, and raw/staging table setup.
+2.  Load sample member H/D feed into `RAW.MEMBER_FEED_RAW`.
+3.  Parse and validate member records into staging.
+4.  Load sample redemption JSON into `RAW.REDEMPTIONS_RAW`.
+5.  Flatten and validate redemption transactions.
+6.  Run the redemption-to-member join.
+7.  Create country target tables and `STAGING.VW_MEMBER_LATEST`.
+8.  Create and execute `CURATED.SP_REFRESH_COUNTRY_TABLES()`.
+9.  Run the country-movement test and restore the sample state.
+10. Run final validation queries.
 
-Run the SQL worksheets/scripts in dependency order. The exact filenames
-in the repository should match the exported Snowflake worksheets.
+Keep legacy scripts for the earlier `INDIA_RAW`, `USA_RAW`,
+`AUSTRALIA_RAW`, `MEMBER_STAGING`, or older `MEMBERS_*` pipeline
+separate from the new H/D feed execution path.
 
-  -----------------------------------------------------------------------------------
-                         Order Script / worksheet               Purpose
-  ---------------------------- -------------------------------- ---------------------
-                             1 Raw table DDL / setup            Create database
-                                                                schemas and raw
-                                                                landing objects
+## Sample validation results
 
-                             2 Member raw load                  Load or seed the
-                                                                sample H/D member
-                                                                lines into raw
+  Validation                                                         Result
+  ------------------------------------------------ ------------------------
+  Raw member feed records including header                                6
+  Member staging records after duplicate cleanup                          5
+  Unique member names                                                     5
+  Invalid mandatory member records                                        0
+  Duplicate member keys                                                   0
+  Member quarantine records                                               0
+  Country target records                             5 total; 1 per country
+  Cross-country duplicate members                                    0 rows
+  Raw redemption JSON documents                                           1
+  Redemption staging transactions                                         2
+  Duplicate redemption transaction IDs                               0 rows
+  Unmatched redemption members                                       0 rows
 
-                             3 `09_HD_Feed_Processing.sql`      Member quarantine,
-                                                                parsing, staging
-                                                                load, and
-                                                                data-quality checks
+The raw redemption count is one because it counts JSON documents; the
+staging count is two because the document contains two redemption
+entries.
 
-                             4 Redemption raw and staging       Load JSON, flatten
-                               processing                       redemption array, and
-                                                                validate transactions
+## Production-scale considerations
 
-                             5 Redemption/member join           Demonstrate the
-                                                                member lookup using
-                                                                `MEMBER_ID`
+The assessment asks for a design that considers very high data volumes.
+This sample has not been load-tested at that scale. Production
+considerations include: - Snowflake stages with `COPY INTO` or
+Snowpipe. - Batch IDs and load-control tables for file tracking and
+accepted/rejected counts. - Idempotent incremental `MERGE` processing
+instead of blind inserts or full refreshes. - Source-generated change
+timestamps or sequence numbers. - Snowflake Tasks or an external
+orchestrator for dependencies, retries, backfills, and alerts. - Streams
+and Tasks where change-driven processing is appropriate. - JSON schema
+validation and replayable raw payload retention. - Workload-based
+warehouse sizing and measured performance benchmarks.
 
-                             6 `10_Country_Target_Tables.sql`   Create country
-                                                                targets,
-                                                                latest-record view,
-                                                                refresh procedure,
-                                                                and country
-                                                                validations
-
-                             7 `11_Country_Movement_Test.sql`   Demonstrate a member
-                                                                moving between
-                                                                country targets and
-                                                                restore the sample
-
-                             8 `12_Final_Validation.sql`        Run final end-to-end
-                                                                validation queries
-  -----------------------------------------------------------------------------------
-
-**Execution note:** The member processing script includes a staging
-full-refresh (`TRUNCATE`) pattern in the demonstrated version. Run it
-only when you intend to rebuild staging from the raw sample. For
-incremental production loads, replace full truncation with an idempotent
-`MERGE`/upsert strategy and maintain a load-control mechanism.
-
-## 8. Validation results for the supplied sample
-
-The final validation run returned:
-
-  Check                                                                  Result
-  -------------------------------------- --------------------------------------
-  Raw member detail records                                                   5
-  Staging member records                                                      5
-  Member quarantine records                                                   0
-  Raw redemption JSON documents                                               1
-  Staging redemption transactions                                             2
-  Redemption quarantine records                                               0
-  Duplicate redemption transaction IDs                                   0 rows
-  Unmatched redemption members                                           0 rows
-  Invalid redemption records                                             0 rows
-  Country target counts                    1 member in each of 5 country tables
-  Cross-country duplicate members                                        0 rows
-  Country movement test                        Passed; original sample restored
-
-The raw redemption count is one because it counts JSON documents. The
-staging redemption count is two because the JSON document contains two
-redemption entries.
-
-## 9. Production-scale considerations
-
-The assessment asks for a design that considers billions of records per
-day. The current implementation demonstrates the transformations and
-correctness rules on the supplied sample, but it has not been
-load-tested at that scale.
-
-A production deployment should consider:
-
--   **Managed file ingestion:** use Snowflake stages with `COPY INTO` or
-    Snowpipe for continuous file ingestion. Retain file metadata and use
-    a load history/control table to make ingestion idempotent.
--   **Incremental processing:** process only newly arrived files/records
-    rather than truncating and rebuilding the entire staging table.
--   **Micro-batching and orchestration:** use Snowflake Tasks or an
-    external orchestrator to control dependencies, retries, backfills,
-    and failure alerts.
--   **Change capture:** use a source-provided change timestamp/version.
-    Where appropriate, use Streams and Tasks to process changed rows
-    rather than repeatedly scanning all historical records.
--   **Deduplication:** deduplicate within each incoming batch and
-    enforce logical uniqueness through deterministic
-    `ROW_NUMBER()`/`MERGE` logic. Snowflake standard-table primary-key
-    constraints are generally informational, so the pipeline must
-    enforce the business key.
--   **Data pruning:** design clustering and filtering around actual
-    query patterns and measured cardinality; do not add clustering keys
-    without workload evidence.
--   **Semi-structured processing:** validate JSON shape and array size,
-    flatten in controlled batches, and retain the raw `VARIANT` payload
-    for replay and audit.
--   **Operational controls:** record batch IDs, source file names, row
-    counts, accepted/rejected counts, start/end timestamps, status, and
-    error details. Add alerting, retry handling, and replay procedures.
--   **Performance validation:** benchmark representative data volumes,
-    warehouse sizes, concurrency, and SLA targets before claiming
-    production readiness.
-
-## 10. Repository structure
-
-A suggested repository layout:
+## Suggested repository structure
 
 ``` text
 .
@@ -368,72 +196,43 @@ A suggested repository layout:
 │   ├── 11_Country_Movement_Test.sql
 │   └── 12_Final_Validation.sql
 ├── sample_data/
+│   ├── member_feed_sample.txt
 │   └── redemptions.json
 └── docs/
     └── architecture.png
 ```
 
-Adjust the filenames to the actual files committed to the repository. Do
-not include credentials, account identifiers, private keys, or personal
-access tokens.
+Adjust filenames to match the actual exported scripts. Never commit
+credentials, account identifiers, private keys, tokens, or secrets.
 
-## 11. Git and submission checklist
+## Suggested incremental Git commits
 
-The assessment requests incremental commits so reviewers can understand
-how the solution evolved. If not already done, commit the work in
-logical steps, for example:
+The assessment asks for incremental commits. Create real commits in
+logical stages and retain the history: 1.
+`chore: add Snowflake database and raw table setup` 2.
+`feat: parse member feed and add staging validations` 3.
+`feat: add member quarantine handling` 4.
+`feat: flatten redemption JSON into staging` 5.
+`feat: add country latest-record refresh procedure` 6.
+`test: add country movement and end-to-end validations` 7.
+`docs: add architecture and assessment README`
 
-1.  `chore: add Snowflake database and raw table setup`
-2.  `feat: parse member feed and add staging validations`
-3.  `feat: add member quarantine handling`
-4.  `feat: flatten redemption JSON into staging`
-5.  `feat: add country latest-record refresh procedure`
-6.  `test: add country movement and end-to-end validations`
-7.  `docs: add architecture and assessment README`
+Only claim commits that actually exist.
 
-Before submission:
+## Submission checklist
 
--   [ ] Include the README and all SQL scripts required to reproduce the
-    result.
--   [ ] Include the sample JSON and any permitted sample flat-file data.
+-   [ ] Include README and all SQL scripts needed to reproduce the
+    solution.
+-   [ ] Include permitted sample member feed and redemption JSON.
 -   [ ] Include an architecture diagram if available.
--   [ ] Verify the scripts run in the documented order.
--   [ ] Ensure the country movement test cleans up its temporary test
-    row.
--   [ ] Ensure no credentials or secrets are committed.
--   [ ] Include the actual Git commit history; do not claim incremental
-    commits unless they exist.
--   [ ] Be ready to explain the key-column choice, DOB parsing
-    assumption, postcode discrepancy, latest-record ordering limitation,
-    quarantine design, and production-scale improvements.
-
-## 12. Assessment coverage
-
-  -----------------------------------------------------------------------
-  Assessment deliverable              Implementation
-  ----------------------------------- -----------------------------------
-  Raw, staging, and country target    Created in Snowflake
-  DDL                                 
-
-  Age and stale-member derivation     Implemented in member staging
-
-  Country split and                   View plus transactional country
-  latest-record-wins                  refresh procedure
-
-  JSON flattening and member join     Implemented with `LATERAL FLATTEN`
-                                      and `MEMBER_ID` join
-
-  Mandatory/key validations and       Implemented with quarantine and
-  additional checks                   validation queries
-
-  Live demonstration                  Demonstrate ingestion,
-                                      transformations, quarantine
-                                      behavior, country movement, JSON
-                                      flattening, and final checks
-  -----------------------------------------------------------------------
-
-------------------------------------------------------------------------
-
-**Final note:** This README describes the implementation and test
-evidence from the supplied sample. Clearly distinguish demonstrated
-behavior from production design recommendations during the interview.
+-   [ ] Document script execution order.
+-   [ ] Keep legacy scripts separate from the H/D pipeline.
+-   [ ] Ensure the country-movement test restores the original sample
+    state.
+-   [ ] Fix and retest the member procedure for idempotent incremental
+    execution before presenting it as production-ready or scheduling it.
+-   [ ] Include actual incremental Git commits.
+-   [ ] Remove credentials and secrets.
+-   [ ] Be ready to explain the member-key assumption, DOB parsing,
+    postcode discrepancy, latest-record ordering fallback, quarantine
+    handling, and production-scale improvements.
